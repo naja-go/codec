@@ -69,7 +69,8 @@ Errors wrap their cause, so `errors.Is(err, strconv.ErrRange)` works, as do
 `Decode` cannot produce, such as a struct.
 
 Decoded values share no storage with their source, except for values taken as
-`any`.
+`any`. `SharesStorage` reports whether that applies to a type, for callers that
+need to copy the source first.
 
 ## Parsing and formatting text
 
