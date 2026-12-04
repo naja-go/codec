@@ -49,7 +49,8 @@ var (
 // decoded from a string, as the bytes of that string.
 //
 // The result shares no storage with v, except where the value is taken as
-// any: those are handed out as they are, not copied.
+// any: those are handed out as they are, not copied. SharesStorage reports
+// whether that applies to a type.
 func Decode[T any](v any) (T, error) {
 	var zero T
 
@@ -75,11 +76,11 @@ func Decode[T any](v any) (T, error) {
 // DecodeValue is Decode for a type that is only known at run time. The
 // returned Value has type t.
 func DecodeValue(v any, t reflect.Type) (reflect.Value, error) {
-	decode, err := decoderFor(t)
+	d, err := decoderFor(t)
 	if err != nil {
 		return reflect.Value{}, err
 	}
-	return decode(v)
+	return d.decode(v)
 }
 
 // Supports reports whether Decode can produce a t.
@@ -88,12 +89,30 @@ func Supports(t reflect.Type) bool {
 	return err == nil
 }
 
+// SharesStorage reports whether a value decoded to t can share storage with
+// the value it was decoded from. That is the case when t is any, or a slice
+// or map that holds values of type any at some depth: those values are taken
+// as they are, not copied. A caller that must not hand its own storage out,
+// or have it changed, copies the value before decoding it to such a type.
+//
+// It reports false for every other type, including one Decode does not
+// support.
+func SharesStorage(t reflect.Type) bool {
+	d, _ := decoderFor(t)
+	return d.shares
+}
+
 // A decoder converts a value to one fixed type.
-type decoder func(v any) (reflect.Value, error)
+type decoder struct {
+	decode func(v any) (reflect.Value, error)
+
+	// shares is set if the decoded value can share storage with v.
+	shares bool
+}
 
 type cachedDecoder struct {
-	decode decoder
-	err    error
+	decoder
+	err error
 }
 
 // decoders caches the decoder of every type asked for, as building one looks
@@ -103,47 +122,47 @@ var decoders sync.Map // reflect.Type -> cachedDecoder
 func decoderFor(t reflect.Type) (decoder, error) {
 	if cached, ok := decoders.Load(t); ok {
 		c := cached.(cachedDecoder)
-		return c.decode, c.err
+		return c.decoder, c.err
 	}
-	decode, err := buildDecoder(t, map[reflect.Type]bool{})
-	decoders.Store(t, cachedDecoder{decode: decode, err: err})
-	return decode, err
+	d, err := buildDecoder(t, map[reflect.Type]bool{})
+	decoders.Store(t, cachedDecoder{decoder: d, err: err})
+	return d, err
 }
 
-// buildDecoder builds the decoder for t. building holds the slice and map
+// buildDecoder builds the decoder for t. The "building" param holds the slice and map
 // types on the way down to t, so that a type that contains itself, such as
 // `type Tree []Tree`, is reported as unsupported instead of recursing forever.
 func buildDecoder(t reflect.Type, building map[reflect.Type]bool) (decoder, error) {
 	if t.Kind() == reflect.Interface {
 		if t.NumMethod() != 0 {
-			return nil, unsupported(t)
+			return decoder{}, unsupported(t)
 		}
-		return anyDecoder(t), nil
+		return decoder{decode: decodeAny(t), shares: true}, nil
 	}
 	if c, ok := For(t); ok {
-		return scalarDecoder(t, c), nil
+		return decoder{decode: decodeScalar(t, c)}, nil
 	}
 
 	if t.Kind() != reflect.Slice && t.Kind() != reflect.Map {
-		return nil, unsupported(t)
+		return decoder{}, unsupported(t)
 	}
 	if t.Kind() == reflect.Map && t.Key().Kind() != reflect.String {
-		return nil, unsupported(t)
+		return decoder{}, unsupported(t)
 	}
 	if building[t] {
-		return nil, unsupported(t)
+		return decoder{}, unsupported(t)
 	}
 	building[t] = true
 	defer delete(building, t)
 
 	elem, err := buildDecoder(t.Elem(), building)
 	if err != nil {
-		return nil, err
+		return decoder{}, err
 	}
 	if t.Kind() == reflect.Slice {
-		return sliceDecoder(t, elem), nil
+		return decoder{decode: decodeSlice(t, elem.decode), shares: elem.shares}, nil
 	}
-	return mapDecoder(t, elem), nil
+	return decoder{decode: decodeMap(t, elem.decode), shares: elem.shares}, nil
 }
 
 func unsupported(t reflect.Type) error {
@@ -154,8 +173,8 @@ func mismatch(v any, t reflect.Type) error {
 	return fmt.Errorf("cannot convert a value of type %T to %s", v, t)
 }
 
-// anyDecoder takes the value as it is.
-func anyDecoder(t reflect.Type) decoder {
+// decodeAny takes the value as it is.
+func decodeAny(t reflect.Type) func(v any) (reflect.Value, error) {
 	return func(v any) (reflect.Value, error) {
 		out := reflect.New(t).Elem()
 		if v != nil {
@@ -165,8 +184,8 @@ func anyDecoder(t reflect.Type) decoder {
 	}
 }
 
-// scalarDecoder decodes a single value through its text.
-func scalarDecoder(t reflect.Type, c Codec) decoder {
+// decodeScalar decodes a single value through its text.
+func decodeScalar(t reflect.Type, c Codec) func(v any) (reflect.Value, error) {
 	// Values of these types hold no storage that could be shared, so one
 	// that is already a t is used directly.
 	direct := t == reflect.TypeFor[time.Time]()
@@ -203,8 +222,8 @@ func scalarDecoder(t reflect.Type, c Codec) decoder {
 	}
 }
 
-// sliceDecoder decodes a slice or an array element by element.
-func sliceDecoder(t reflect.Type, elem decoder) decoder {
+// decodeSlice decodes a slice or an array element by element.
+func decodeSlice(t reflect.Type, elem func(v any) (reflect.Value, error)) func(v any) (reflect.Value, error) {
 	isBytes := t.Elem().Kind() == reflect.Uint8
 
 	return func(v any) (reflect.Value, error) {
@@ -240,8 +259,8 @@ func sliceDecoder(t reflect.Type, elem decoder) decoder {
 	}
 }
 
-// mapDecoder decodes a map with string keys entry by entry.
-func mapDecoder(t reflect.Type, elem decoder) decoder {
+// decodeMap decodes a map with string keys entry by entry.
+func decodeMap(t reflect.Type, elem func(v any) (reflect.Value, error)) func(v any) (reflect.Value, error) {
 	return func(v any) (reflect.Value, error) {
 		if v == nil {
 			return reflect.Value{}, ErrNoValue

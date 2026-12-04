@@ -252,6 +252,44 @@ func TestDecodeDoesNotAlias(t *testing.T) {
 	}
 }
 
+func TestSharesStorage(t *testing.T) {
+	type conf struct{ Port int }
+
+	for typ, want := range map[reflect.Type]bool{
+		reflect.TypeFor[any]():                        true,
+		reflect.TypeFor[[]any]():                      true,
+		reflect.TypeFor[map[string]any]():             true,
+		reflect.TypeFor[map[string][]any]():           true,
+		reflect.TypeFor[[]map[string][]any]():         true,
+		reflect.TypeFor[int]():                        false,
+		reflect.TypeFor[string]():                     false,
+		reflect.TypeFor[[]byte]():                     false,
+		reflect.TypeFor[net.IP]():                     false,
+		reflect.TypeFor[*big.Int]():                   false,
+		reflect.TypeFor[[]port]():                     false,
+		reflect.TypeFor[map[string][]time.Duration](): false,
+
+		// Types that are not supported share nothing, as nothing is decoded.
+		reflect.TypeFor[conf]():          false,
+		reflect.TypeFor[tree]():          false,
+		reflect.TypeFor[error]():         false,
+		reflect.TypeFor[map[int]any]():   false,
+		reflect.TypeFor[[]map[int]any](): false,
+	} {
+		if got := SharesStorage(typ); got != want {
+			t.Errorf("SharesStorage(%s) = %v, want %v", typ, got, want)
+		}
+	}
+
+	// What SharesStorage reports is what Decode does.
+	src := []any{[]any{"a"}}
+	shared, _ := Decode[[]any](src)
+	shared[0].([]any)[0] = "changed"
+	if src[0].([]any)[0] != "changed" {
+		t.Error("Decode[[]any] copied a value it is documented to take as it is")
+	}
+}
+
 func TestDecodeValue(t *testing.T) {
 	v, err := DecodeValue("8080", reflect.TypeFor[port]())
 	if err != nil || v.Type() != reflect.TypeFor[port]() || v.Uint() != 8080 {
